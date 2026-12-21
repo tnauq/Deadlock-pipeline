@@ -1,0 +1,33 @@
+name: Probe lake boards
+
+# Manual only. Reads the v2 lake's leaderboard / hero_leaderboard tables and
+# compares them with the live API boards. No SQL quota used (lake only), plus
+# ~8 calls to the 100 req/s leaderboard bucket.
+
+on:
+  workflow_dispatch:
+    inputs:
+      heroes:
+        description: "Hero ids to compare"
+        required: false
+        default: "1,7,13"
+        type: string
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Probe
+        env:
+          PROBE_HEROES: ${{ inputs.heroes }}
+          REGIONS: NAmerica,Europe
+        run: python3 probe_lake_boards.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-lake-boards
+          path: output/probe_lake_boards.json
