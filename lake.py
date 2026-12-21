@@ -56,7 +56,13 @@ import urllib.request
 from importlib import metadata
 
 LAKE_URL = (os.environ.get("LAKE_URL") or "https://data.deadlock-api.com").rstrip("/")
-MANIFEST_URL = os.environ.get("LAKE_MANIFEST") or LAKE_URL + "/v1/manifest.json"
+# 2026-12-21: deadlock-api replaced /v1/manifest.json (404 since ~11:00 UTC)
+# with /v2/manifest.json: Vortex data files instead of parquet, and the catalog
+# is a .duckdb file (v2/catalog/<n>.duckdb). v1 stays as a fallback in case
+# they bring it back. LAKE_MANIFEST overrides both.
+MANIFEST_URLS = ([os.environ["LAKE_MANIFEST"]] if os.environ.get("LAKE_MANIFEST")
+                 else [LAKE_URL + "/v2/manifest.json", LAKE_URL + "/v1/manifest.json"])
+MANIFEST_URL = MANIFEST_URLS[0]
 # A local DuckDB database with the lake's tables (match_player, steam_profiles)
 # in place of the real lake. Tests and offline mocks only.
 LAKE_DB = os.environ.get("LAKE_DB") or ""
@@ -207,6 +213,14 @@ def _setup(con, remote, tmp=None):
         stmts += ["INSTALL httpfs", "LOAD httpfs", "INSTALL ducklake", "LOAD ducklake"]
     for s in stmts:
         con.execute(s)
+    if remote:
+        # v2 lake files are Vortex. Best effort: a v1 (parquet) lake doesn't need it.
+        for s in ("INSTALL vortex", "LOAD vortex"):
+            try:
+                con.execute(s)
+            except Exception as e:
+                log("%s: %s" % (s, first_line(e)))
+                break
     # icu supplies the TimeZone setting and TIMESTAMPTZ arithmetic. It is
     # built into the Python wheels; the install is a fallback.
     try:
@@ -239,6 +253,90 @@ def _setup(con, remote, tmp=None):
                 con.execute(s)
             except Exception as e:
                 log("%s: %s" % (s, first_line(e)))
+
+
+def _fetch_manifest():
+    """(manifest dict, url) from the first manifest URL that answers."""
+    errs = []
+    for url in MANIFEST_URLS:
+        try:
+            return json.loads(_http(url).decode("utf-8")), url
+        except Exception as e:
+            errs.append("%s: %s" % (url, first_line(e)))
+    raise RuntimeError("no lake manifest answered (%s)" % "; ".join(errs))
+
+
+def _usable(con):
+    """True if the attached `lake` resolves match_player."""
+    con.execute("SELECT * FROM lake.match_player LIMIT 0").fetchall()
+    return True
+
+
+def _manifest_files(node, out):
+    """Every data-file key under a manifest table entry, samples excluded."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "sample":
+                continue
+            if k == "key" and isinstance(v, str) and not v.endswith(".json"):
+                out.append(v)
+            else:
+                _manifest_files(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _manifest_files(v, out)
+    return out
+
+
+def _attach_catalog(con, path, key, manifest, base, tmp):
+    """Attach the downloaded catalog as `lake`; returns (target, how).
+
+    v1: a DuckLake catalog ("ducklake:<file>"). v2 (2026-12-21): a .duckdb
+    catalog, tried first as a plain DuckDB database (its views read the Vortex
+    files), then as DuckLake metadata. If neither resolves match_player, the
+    tables are rebuilt as views straight from the manifest's file lists.
+    """
+    if key.endswith(".duckdb"):
+        tries = [(path, "as a DuckDB database"), ("ducklake:" + path, "as DuckLake")]
+    else:
+        tries = [("ducklake:" + path, "as DuckLake"), (path, "as a DuckDB database")]
+    errs = []
+    for target, how in tries:
+        try:
+            con.execute("ATTACH %s AS lake (READ_ONLY)" % _sql_str(target))
+        except Exception as e:
+            errs.append("%s: %s" % (how, first_line(e)))
+            continue
+        try:
+            con.execute("USE lake")
+            _usable(con)
+            return target, how
+        except Exception as e:
+            errs.append("%s: %s" % (how, first_line(e)))
+            con.execute("USE memory")
+            con.execute("DETACH lake")
+    log("catalog not usable directly (%s); building views from the manifest"
+        % "; ".join(errs))
+    tables = manifest.get("tables") or {}
+    if not tables:
+        raise RuntimeError("could not attach the lake catalog (%s)" % "; ".join(errs))
+    views = os.path.join(tmp, "manifest_views.duckdb")
+    con.execute("ATTACH %s AS lake" % _sql_str(views))
+    built = []
+    for name, entry in tables.items():
+        keys = _manifest_files(entry, [])
+        if not keys:
+            continue
+        urls = ", ".join(_sql_str(base + "/" + k.lstrip("/")) for k in keys)
+        reader = "read_vortex" if keys[0].endswith(".vortex") else "read_parquet"
+        con.execute("CREATE OR REPLACE VIEW lake.main.%s AS SELECT * FROM %s([%s])"
+                    % (ident(name), reader, urls))
+        built.append(name)
+    con.execute("DETACH lake")
+    con.execute("ATTACH %s AS lake (READ_ONLY)" % _sql_str(views))
+    con.execute("USE lake")
+    _usable(con)
+    return views, "via manifest views (%s)" % ", ".join(built)
 
 
 def _detect_types():
@@ -277,11 +375,10 @@ def connect():
         _state["attach"] = (LAKE_DB, False, None)
         what = "local database %s" % LAKE_DB
     else:
-        manifest = json.loads(_http(MANIFEST_URL).decode("utf-8"))
+        manifest, murl = _fetch_manifest()
         key = manifest.get("catalog")
         if not key:
-            raise RuntimeError("the lake manifest at %s names no DuckLake catalog"
-                               % MANIFEST_URL)
+            raise RuntimeError("the lake manifest at %s names no catalog" % murl)
         base = (manifest.get("public_url") or LAKE_URL).rstrip("/")
         writer = (manifest.get("duckdb_version") or "").lstrip("v")
         duckdb = _ensure_duckdb(DUCKDB_VERSION or writer)
@@ -291,17 +388,20 @@ def connect():
         # reader needs. Same as deadlock-api's own /v1/sql and MCP server.
         blob = _http(base + "/" + key.lstrip("/"))
         tmp = tempfile.mkdtemp(prefix="deadlock-lake-")
-        path = os.path.join(tmp, "catalog.ducklake")
+        path = os.path.join(tmp, "catalog" + (".duckdb" if key.endswith(".duckdb")
+                                              else ".ducklake"))
         with open(path, "wb") as f:
             f.write(blob)
         _state["tmp"] = tmp
         con = duckdb.connect()
         _setup(con, remote=True, tmp=tmp)
-        con.execute("ATTACH %s AS lake (READ_ONLY)" % _sql_str("ducklake:" + path))
-        _state["attach"] = ("ducklake:" + path, True, tmp)
-        what = ("manifest v%s, generated %s, catalog %s (%.1f MB, written by DuckDB %s)"
-                % (manifest.get("version", "?"), manifest.get("generated_at", "?"),
-                   key, len(blob) / 1e6, writer or "?"))
+        target, how = _attach_catalog(con, path, key, manifest, base, tmp)
+        _state["attach"] = (target, True, tmp)
+        what = ("manifest %s v%s (%s), generated %s, catalog %s (%.1f MB, written by "
+                "DuckDB %s, attached %s)"
+                % (murl.rsplit("/", 2)[-2], manifest.get("version", "?"),
+                   manifest.get("format", "parquet"), manifest.get("generated_at", "?"),
+                   key, len(blob) / 1e6, writer or "?", how))
     con.execute("USE lake")
     _state["con"] = con
     _state["dirty"] = False
