@@ -274,8 +274,8 @@
  "exclusions": {
   "disabled": 77,
   "not_shopable": 77,
-  "not_in_wiki_list": 93,
-  "unnamed": 55,
+  "not_in_wiki_list": 162,
+  "unnamed": 124,
   "alt_mode": 23,
   "lost_class_pin": 1
  },
@@ -284,9 +284,10 @@
   "_unnamed+disabled+not_shopable+not_in_wiki_list": 55,
   "_alt_mode+disabled+not_shopable+not_in_wiki_list": 6,
   "_disabled+not_shopable+lost_class_pin": 1,
-  "_alt_mode+not_in_wiki_list": 17
+  "_alt_mode+not_in_wiki_list": 17,
+  "_unnamed+not_in_wiki_list": 69
  },
- "n_excluded": 94,
+ "n_excluded": 163,
  "expected_items": 156,
  "wiki_orphans": [],
  "n_slot_or_cost_mismatch": 0,
